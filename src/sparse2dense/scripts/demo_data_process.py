@@ -152,4 +152,4 @@ def demo_0(motion_path: str):
 
 
 if __name__ == "__main__":
-    demo_0("storage/data/mocap/2026-0107_reach/kpt")
+    demo_0("src/sparse2dense/motion/20260210livingroom_forlab")

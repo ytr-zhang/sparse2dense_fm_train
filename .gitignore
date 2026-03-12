@@ -20,3 +20,8 @@ tmp/
 data/
 ckpt/
 storage
+# Large files - checkpoints, data, logs
+checkpoints/
+*.npz
+*.log
+visualizations/
