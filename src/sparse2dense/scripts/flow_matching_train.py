@@ -7,6 +7,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import sys
 from torch.utils.data import Dataset, DataLoader
 from pathlib import Path
 from typing import Tuple
@@ -14,6 +15,13 @@ from tqdm import tqdm
 
 from src.sparse2dense.motion.motion_process import MotionLoader, KEY_BODY_NAMES
 from src.sparse2dense.utils.lab_api import matrix_from_quat, subtract_frame_transforms
+
+# ── Motion state layout ──────────────────────────────────────────────────
+# [height(1), gravity(3), lin_vel_xy(2), ang_vel_z(1), joint_pos(29), joint_vel(29)] = 65
+JOINT_POS_START = 7
+JOINT_POS_END = 36
+JOINT_POS_DIM = 29
+MOTION_STATE_DIM = 65
 
 
 def goal_conditioned_motion_chunk(
@@ -27,6 +35,8 @@ def goal_conditioned_motion_chunk(
 
     motion_state_list = []
     command_list = []
+    sample_clip_ids = []
+    sample_start_offsets = []
 
     for clip_id in range(num_clips):
         clip_head = motion_loader.clip_id_head[clip_id]
@@ -42,6 +52,19 @@ def goal_conditioned_motion_chunk(
             + offset[None, :]
         )
         m_ids = m_ids_rel + clip_head
+
+        # Metadata for each sample (used to build next-chunk pairing)
+        sample_clip_ids.append(
+            torch.full(
+                (num_motion_states,),
+                clip_id,
+                device=clip_head.device,
+                dtype=torch.long,
+            )
+        )
+        sample_start_offsets.append(
+            torch.arange(num_motion_states, device=clip_head.device, dtype=torch.long)
+        )
 
         # Extract motion state
         m_state = torch.cat(
@@ -108,7 +131,9 @@ def goal_conditioned_motion_chunk(
 
     motion_state = torch.cat(motion_state_list, dim=0)
     command = torch.cat(command_list, dim=0)
-    return motion_state, command
+    sample_clip_ids = torch.cat(sample_clip_ids, dim=0)
+    sample_start_offsets = torch.cat(sample_start_offsets, dim=0)
+    return motion_state, command, sample_clip_ids, sample_start_offsets
 
 
 def normalize(x, mean, std):
@@ -145,13 +170,13 @@ class ActionChunkDataset(Dataset):
 
             # Load motion data
             self.loader = MotionLoader(data_path, device="cpu")
-            raw_motion_state, raw_command = goal_conditioned_motion_chunk(
+            raw_motion_state, raw_command, sample_clip_ids, sample_start_offsets = goal_conditioned_motion_chunk(
                 self.loader, history_len, future_len
             )
         else:
             # Compute normalization
             self.loader = MotionLoader(data_path, device="cpu")
-            raw_motion_state, raw_command = goal_conditioned_motion_chunk(
+            raw_motion_state, raw_command, sample_clip_ids, sample_start_offsets = goal_conditioned_motion_chunk(
                 self.loader, history_len, future_len
             )
 
@@ -171,6 +196,29 @@ class ActionChunkDataset(Dataset):
 
         self.motion_state = normalize(raw_motion_state, self.motion_mean, self.motion_std)
         self.command = normalize(raw_command, self.command_mean, self.command_std)
+        self.sample_clip_ids = sample_clip_ids.long()
+        self.sample_start_offsets = sample_start_offsets.long()
+
+        # Build next-chunk index map:
+        # current sample starts at local offset k; next chunk starts at k + future_len
+        index_by_key = {
+            (int(self.sample_clip_ids[i]), int(self.sample_start_offsets[i])): i
+            for i in range(self.motion_state.shape[0])
+        }
+        next_indices = torch.full((self.motion_state.shape[0],), -1, dtype=torch.long)
+        for i in range(self.motion_state.shape[0]):
+            key_next = (
+                int(self.sample_clip_ids[i]),
+                int(self.sample_start_offsets[i] + self.future_len),
+            )
+            j = index_by_key.get(key_next, -1)
+            if j >= 0:
+                next_indices[i] = j
+        self.next_indices = next_indices
+
+        # Target normalization stats (joint_pos only, for inference unnormalization)
+        self.target_mean = self.motion_mean[JOINT_POS_START:JOINT_POS_END]
+        self.target_std = self.motion_std[JOINT_POS_START:JOINT_POS_END]
 
         print(f"Dataset loaded: {len(self)} samples")
         print(f"Motion state shape: {self.motion_state.shape}")
@@ -179,12 +227,7 @@ class ActionChunkDataset(Dataset):
     def __len__(self) -> int:
         return self.motion_state.shape[0]
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Returns:
-            condition: [command + history_motion]
-            target: future action chunk [future_len, motion_dim]
-        """
+    def _make_condition_target(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
         history_motion = self.motion_state[idx, :self.history_len, :]
         future_motion = self.motion_state[idx, self.history_len:, :]
         command = self.command[idx]
@@ -192,56 +235,101 @@ class ActionChunkDataset(Dataset):
         # Condition: [command, history_motion_flattened]
         condition = torch.cat([command, history_motion.flatten()], dim=-1)
 
-        # Target: future action chunk flattened
-        target = future_motion.flatten()
-
+        # Target: future joint_pos only (29 dims × future_len)
+        target = future_motion[:, JOINT_POS_START:JOINT_POS_END].flatten()
         return condition, target
 
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Returns:
+            condition: [command + history_motion]
+            target: future action chunk [future_len, motion_dim]
+        """
+        condition, target = self._make_condition_target(idx)
+
+        next_idx = int(self.next_indices[idx].item())
+        if next_idx >= 0:
+            next_condition, next_target = self._make_condition_target(next_idx)
+            has_next = torch.tensor(1.0, dtype=condition.dtype)
+        else:
+            # Keep tensor shapes consistent; this sample won't contribute to boundary loss
+            next_condition, next_target = condition, target
+            has_next = torch.tensor(0.0, dtype=condition.dtype)
+
+        return condition, target, next_condition, next_target, has_next
+
 
 # ============================================================================
-# Flow Matching Model
+# Flow Matching Model (Deep Residual MLP)
 # ============================================================================
+
+class ResidualBlock(nn.Module):
+    """Pre-norm residual block: LayerNorm → Linear → SiLU → Dropout → Linear → skip"""
+
+    def __init__(self, dim: int, dropout: float = 0.1):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim)
+        self.linear1 = nn.Linear(dim, dim)
+        self.norm2 = nn.LayerNorm(dim)
+        self.linear2 = nn.Linear(dim, dim)
+        self.dropout = nn.Dropout(dropout)
+        self.act = nn.SiLU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        residual = x
+        x = self.act(self.linear1(self.norm1(x)))
+        x = self.dropout(x)
+        x = self.linear2(self.norm2(x))
+        x = self.dropout(x)
+        return x + residual
+
 
 class FlowMatchingMLP(nn.Module):
-    """MLP-based Flow Matching model for action chunk prediction"""
+    """Deep residual MLP for Flow Matching action chunk prediction.
+
+    Architecture: input_proj → N × ResidualBlock → output_norm → output_proj
+    Default 8 residual blocks ≈ 16 linear layers with skip connections.
+    """
 
     def __init__(
         self,
-        condition_dim: int,        output_dim: int,
-        hidden_dims: list = [512, 512, 512],
-        time_embed_dim: int = 128
+        condition_dim: int,
+        output_dim: int,
+        hidden_dim: int = 512,
+        num_blocks: int = 8,
+        time_embed_dim: int = 128,
+        dropout: float = 0.1,
     ):
         super().__init__()
         self.condition_dim = condition_dim
         self.output_dim = output_dim
         self.time_embed_dim = time_embed_dim
 
-        # Time embedding (sinusoidal)
+        # Time embedding (sinusoidal → MLP)
         self.time_mlp = nn.Sequential(
             nn.Linear(time_embed_dim, time_embed_dim),
             nn.SiLU(),
             nn.Linear(time_embed_dim, time_embed_dim),
         )
 
-        # Main network
+        # Input projection
         input_dim = output_dim + condition_dim + time_embed_dim
-        layers = []
-        prev_dim = input_dim
+        self.input_proj = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+        )
 
-        for hidden_dim in hidden_dims:
-            layers.extend([
-                nn.Linear(prev_dim, hidden_dim),
-                nn.LayerNorm(hidden_dim),
-                nn.SiLU(),
-                nn.Dropout(0.1),
-            ])
-            prev_dim = hidden_dim
+        # Deep residual trunk
+        self.blocks = nn.ModuleList([
+            ResidualBlock(hidden_dim, dropout=dropout) for _ in range(num_blocks)
+        ])
 
-        layers.append(nn.Linear(prev_dim, output_dim))
-        self.net = nn.Sequential(*layers)
+        # Output projection
+        self.output_norm = nn.LayerNorm(hidden_dim)
+        self.output_proj = nn.Linear(hidden_dim, output_dim)
 
     def sinusoidal_embedding(self, t: torch.Tensor) -> torch.Tensor:
-        """Sinusoidal time embedding"""
         half_dim = self.time_embed_dim // 2
         emb = torch.log(torch.tensor(10000.0)) / (half_dim - 1)
         emb = torch.exp(torch.arange(half_dim, device=t.device) * -emb)
@@ -261,15 +349,16 @@ class FlowMatchingMLP(nn.Module):
         t_emb = self.sinusoidal_embedding(t)
         t_emb = self.time_mlp(t_emb)
 
-        # Concatenate all inputs
-        net_input = torch.cat([x_t, condition, t_emb], dim=-1)
-        velocity = self.net(net_input)
-
-        return velocity
+        h = torch.cat([x_t, condition, t_emb], dim=-1)
+        h = self.input_proj(h)
+        for block in self.blocks:
+            h = block(h)
+        h = self.output_norm(h)
+        return self.output_proj(h)
 
 
 # ============================================================================
-# Training
+# Training (with temporal smoothness regularization)
 # ============================================================================
 
 class FlowMatchingTrainer:
@@ -278,24 +367,73 @@ class FlowMatchingTrainer:
         model: nn.Module,
         train_loader: DataLoader,
         val_loader: DataLoader = None,
-        lr: float = 3e-4,
-        device: str = "cuda"
+        lr: float = 5e-5,
+        device: str = "cuda",
+        future_len: int = 10,
+        joint_pos_dim: int = JOINT_POS_DIM,
+        smoothness_weight: float = 0.1,
+        boundary_weight: float = 0.3,
     ):
         self.model = model.to(device)
         self.train_loader = train_loader
         self.val_loader = val_loader
         self.device = device
+        self.future_len = future_len
+        self.joint_pos_dim = joint_pos_dim
+        self.smoothness_weight = smoothness_weight
+        self.boundary_weight = boundary_weight
 
         self.optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
         self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             self.optimizer, T_max=len(train_loader) * 100
         )
 
-    def train_step(self, condition: torch.Tensor, target: torch.Tensor) -> float:
-        """Single training step"""
+    def _smoothness_loss(self, x_flat: torch.Tensor) -> torch.Tensor:
+        """Temporal smoothness: penalize frame-to-frame jitter.
+
+        Args:
+            x_flat: [batch, future_len * joint_pos_dim]
+        Returns:
+            scalar mean squared consecutive-frame difference
+        """
+        x = x_flat.view(-1, self.future_len, self.joint_pos_dim)
+        diff = x[:, 1:, :] - x[:, :-1, :]
+        return diff.pow(2).mean()
+
+    def _weighted_smoothness_loss(self, x_flat: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        """Scheme B: apply stronger smoothness regularization at larger t.
+
+        For low-t samples x_t is noise-dominated, so smoothness signal is unreliable.
+        We weight smoothness by w(t) = clamp((t - 0.5) / 0.5, 0, 1).
+        """
+        x = x_flat.view(-1, self.future_len, self.joint_pos_dim)
+        diff = x[:, 1:, :] - x[:, :-1, :]  # [B, T-1, D]
+        per_sample = diff.pow(2).mean(dim=(1, 2))  # [B]
+
+        weights = torch.clamp((t - 0.5) / 0.5, min=0.0, max=1.0)
+        weighted = per_sample * weights
+        denom = weights.sum() + 1e-8
+        return weighted.sum() / denom
+
+    def train_step(
+        self,
+        condition: torch.Tensor,
+        target: torch.Tensor,
+        next_condition: torch.Tensor,
+        next_target: torch.Tensor,
+        has_next: torch.Tensor,
+    ):
+        """Single training step.
+
+        Returns:
+            (total_loss, fm_loss, smooth_loss, boundary_loss)
+        """
         self.model.train()
         condition = condition.to(self.device)
         target = target.to(self.device)
+        next_condition = next_condition.to(self.device)
+        next_target = next_target.to(self.device)
+        has_next = has_next.to(self.device)
 
         batch_size = target.shape[0]
 
@@ -306,8 +444,8 @@ class FlowMatchingTrainer:
         x_0 = torch.randn_like(target)
 
         # Linear interpolation: x_t = (1-t)*x_0 + t*x_1
-        t_expanded = t[:, None]
-        x_t = (1 - t_expanded) * x_0 + t_expanded * target
+        t_exp = t[:, None]
+        x_t = (1 - t_exp) * x_0 + t_exp * target
 
         # Target velocity: dx/dt = x_1 - x_0
         target_velocity = target - x_0
@@ -316,7 +454,30 @@ class FlowMatchingTrainer:
         pred_velocity = self.model(x_t, t, condition)
 
         # Flow matching loss
-        loss = F.mse_loss(pred_velocity, target_velocity)
+        fm_loss = F.mse_loss(pred_velocity, target_velocity)
+
+        # Temporal smoothness on predicted clean sample: x̂₁ = x_t + (1−t)·v
+        x1_pred = x_t + (1 - t_exp) * pred_velocity
+        smooth_loss = self._weighted_smoothness_loss(x1_pred, t)
+
+        # Boundary continuity loss (chunk i last frame vs chunk i+1 first frame)
+        t_next = torch.rand(batch_size, device=self.device)
+        t_next_exp = t_next[:, None]
+        x0_next = torch.randn_like(next_target)
+        x_t_next = (1 - t_next_exp) * x0_next + t_next_exp * next_target
+        pred_velocity_next = self.model(x_t_next, t_next, next_condition)
+        x1_next_pred = x_t_next + (1 - t_next_exp) * pred_velocity_next
+
+        cur_frames = x1_pred.view(-1, self.future_len, self.joint_pos_dim)
+        nxt_frames = x1_next_pred.view(-1, self.future_len, self.joint_pos_dim)
+        per_sample_boundary = (cur_frames[:, -1, :] - nxt_frames[:, 0, :]).pow(2).mean(dim=1)
+        boundary_loss = (per_sample_boundary * has_next).sum() / (has_next.sum() + 1e-8)
+
+        loss = (
+            fm_loss
+            + self.smoothness_weight * smooth_loss
+            + self.boundary_weight * boundary_loss
+        )
 
         # Backward
         self.optimizer.zero_grad()
@@ -325,58 +486,103 @@ class FlowMatchingTrainer:
         self.optimizer.step()
         self.scheduler.step()
 
-        return loss.item()
+        return loss.item(), fm_loss.item(), smooth_loss.item(), boundary_loss.item()
 
     @torch.no_grad()
-    def validate(self) -> float:
-        """Validation"""
+    def validate(self):
+        """Validation. Returns (total_loss, fm_loss, smooth_loss, boundary_loss)."""
         if self.val_loader is None:
-            return 0.0
+            return 0.0, 0.0, 0.0, 0.0
 
         self.model.eval()
-        total_loss = 0.0
-        num_batches = 0
+        total_fm, total_sm, total_bd, n = 0.0, 0.0, 0.0, 0
 
-        for condition, target in self.val_loader:
+        for condition, target, next_condition, next_target, has_next in self.val_loader:
             condition = condition.to(self.device)
             target = target.to(self.device)
+            next_condition = next_condition.to(self.device)
+            next_target = next_target.to(self.device)
+            has_next = has_next.to(self.device)
 
             batch_size = target.shape[0]
             t = torch.rand(batch_size, device=self.device)
             x_0 = torch.randn_like(target)
-            t_expanded = t[:, None]
-            x_t = (1 - t_expanded) * x_0 + t_expanded * target
+            t_exp = t[:, None]
+            x_t = (1 - t_exp) * x_0 + t_exp * target
             target_velocity = target - x_0
 
             pred_velocity = self.model(x_t, t, condition)
-            loss = F.mse_loss(pred_velocity, target_velocity)
+            fm_loss = F.mse_loss(pred_velocity, target_velocity)
 
-            total_loss += loss.item()
-            num_batches += 1
+            x1_pred = x_t + (1 - t_exp) * pred_velocity
+            smooth_loss = self._weighted_smoothness_loss(x1_pred, t)
 
-        return total_loss / num_batches
+            t_next = torch.rand(batch_size, device=self.device)
+            t_next_exp = t_next[:, None]
+            x0_next = torch.randn_like(next_target)
+            x_t_next = (1 - t_next_exp) * x0_next + t_next_exp * next_target
+            pred_velocity_next = self.model(x_t_next, t_next, next_condition)
+            x1_next_pred = x_t_next + (1 - t_next_exp) * pred_velocity_next
 
-    def train(self, num_epochs: int, save_path: str = "checkpoints"):
-        """Training loop"""
+            cur_frames = x1_pred.view(-1, self.future_len, self.joint_pos_dim)
+            nxt_frames = x1_next_pred.view(-1, self.future_len, self.joint_pos_dim)
+            per_sample_boundary = (cur_frames[:, -1, :] - nxt_frames[:, 0, :]).pow(2).mean(dim=1)
+            boundary_loss = (per_sample_boundary * has_next).sum() / (has_next.sum() + 1e-8)
+
+            total_fm += fm_loss.item()
+            total_sm += smooth_loss.item()
+            total_bd += boundary_loss.item()
+            n += 1
+
+        avg_fm = total_fm / n
+        avg_sm = total_sm / n
+        avg_bd = total_bd / n
+        return (
+            avg_fm + self.smoothness_weight * avg_sm + self.boundary_weight * avg_bd,
+            avg_fm,
+            avg_sm,
+            avg_bd,
+        )
+
+    def train(self, num_epochs: int, save_path: str = "checkpoints", start_epoch: int = 0):
+        """Training loop with smoothness loss logging."""
         Path(save_path).mkdir(parents=True, exist_ok=True)
         best_val_loss = float('inf')
 
-        for epoch in range(num_epochs):
+        for epoch in range(start_epoch, start_epoch + num_epochs):
             # Training
-            train_losses = []
-            pbar = tqdm(self.train_loader, desc=f"Epoch {epoch+1}/{num_epochs}")
+            train_losses, fm_losses, sm_losses, bd_losses = [], [], [], []
+            pbar = tqdm(self.train_loader, desc=f"Epoch {epoch+1}/{start_epoch + num_epochs}")
 
-            for condition, target in pbar:
-                loss = self.train_step(condition, target)
+            for condition, target, next_condition, next_target, has_next in pbar:
+                loss, fm, sm, bd = self.train_step(
+                    condition,
+                    target,
+                    next_condition,
+                    next_target,
+                    has_next,
+                )
                 train_losses.append(loss)
-                pbar.set_postfix({"loss": f"{loss:.4f}"})
+                fm_losses.append(fm)
+                sm_losses.append(sm)
+                bd_losses.append(bd)
+                pbar.set_postfix(
+                    {"loss": f"{loss:.4f}", "fm": f"{fm:.4f}", "sm": f"{sm:.4f}", "bd": f"{bd:.4f}"}
+                )
 
-            avg_train_loss = np.mean(train_losses)
+            avg_loss = np.mean(train_losses)
+            avg_fm = np.mean(fm_losses)
+            avg_sm = np.mean(sm_losses)
+            avg_bd = np.mean(bd_losses)
 
             # Validation
-            val_loss = self.validate()
+            val_loss, val_fm, val_sm, val_bd = self.validate()
 
-            print(f"Epoch {epoch+1}: train_loss={avg_train_loss:.4f}, val_loss={val_loss:.4f}")
+            print(
+                f"Epoch {epoch+1}: "
+                f"train={avg_loss:.4f} (fm={avg_fm:.4f} sm={avg_sm:.4f} bd={avg_bd:.4f}) | "
+                f"val={val_loss:.4f} (fm={val_fm:.4f} sm={val_sm:.4f} bd={val_bd:.4f})"
+            )
 
             # Save best model
             if val_loss < best_val_loss and self.val_loader is not None:
@@ -385,7 +591,7 @@ class FlowMatchingTrainer:
                     'epoch': epoch,
                     'model_state_dict': self.model.state_dict(),
                     'optimizer_state_dict': self.optimizer.state_dict(),
-                    'train_loss': avg_train_loss,
+                    'train_loss': avg_loss,
                     'val_loss': val_loss,
                 }, f"{save_path}/best_model.pt")
                 print(f"  → Saved best model (val_loss={val_loss:.4f})")
@@ -408,6 +614,7 @@ def sample_action_chunk(
     model: nn.Module,
     condition: torch.Tensor,
     num_steps: int = 20,
+    #num_steps: int = 50,
     device: str = "cuda"
 ) -> torch.Tensor:
     """
@@ -430,12 +637,22 @@ def sample_action_chunk(
     # Start from noise
     x = torch.randn(batch_size, output_dim, device=device)
 
-    # ODE integration (Euler method)
     dt = 1.0 / num_steps
+
+    # # ODE integration (Euler method)
+    # for step in range(num_steps):
+    #     t = torch.ones(batch_size, device=device) * (step * dt)
+    #     velocity = model(x, t, condition)
+    #     x = x + velocity * dt
+
+    # ODE integration (Midpoint method — 2nd order)
     for step in range(num_steps):
         t = torch.ones(batch_size, device=device) * (step * dt)
-        velocity = model(x, t, condition)
-        x = x + velocity * dt
+        t_mid = t + 0.5 * dt
+        v1 = model(x, t, condition)
+        x_mid = x + 0.5 * dt * v1
+        v_mid = model(x_mid, t_mid, condition)
+        x = x + dt * v_mid
 
     return x
 
@@ -450,13 +667,50 @@ def main():
     history_len = 2
     future_len = 10
     batch_size = 512
-    num_epochs = 200
-    lr = 3e-4
+    num_epochs = 500
+    lr = 5e-5
+    smoothness_weight = 0.3
+    boundary_weight = 0.1
+    resume_from = "checkpoints/v5_smooth03/best_model.pt"
+    resume_optimizer = False
+    save_path = "checkpoints/v6_boundary"
     device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    for arg in sys.argv[1:]:
+        if "=" in arg:
+            key, value = arg.split("=", 1)
+            if key == "data_path":
+                data_path = value
+            elif key == "history_len":
+                history_len = int(value)
+            elif key == "future_len":
+                future_len = int(value)
+            elif key == "batch_size":
+                batch_size = int(value)
+            elif key == "num_epochs":
+                num_epochs = int(value)
+            elif key == "lr":
+                lr = float(value)
+            elif key == "smoothness_weight":
+                smoothness_weight = float(value)
+            elif key == "boundary_weight":
+                boundary_weight = float(value)
+            elif key == "resume_from":
+                resume_from = value
+            elif key == "resume_optimizer":
+                resume_optimizer = value.lower() in ("1", "true", "yes", "y")
+            elif key == "save_path":
+                save_path = value
+            elif key == "device":
+                device = value
 
     print(f"Device: {device}")
     print(f"History length: {history_len}")
     print(f"Future length: {future_len}")
+    print(f"Smoothness weight: {smoothness_weight}")
+    print(f"Boundary weight: {boundary_weight}")
+    print(f"Resume from: {resume_from}")
+    print(f"Resume optimizer: {resume_optimizer}")
 
     # Load dataset
     print("\nLoading dataset...")
@@ -489,24 +743,46 @@ def main():
         pin_memory=True
     )
 
-    # Get dimensions
+    # Get dimensions — output is joint_pos only
     condition_dim = dataset.command.shape[-1] + history_len * dataset.motion_state.shape[-1]
-    output_dim = future_len * dataset.motion_state.shape[-1]
+    output_dim = future_len * JOINT_POS_DIM  # 10 × 29 = 290
 
     print(f"\nModel dimensions:")
     print(f"  Condition dim: {condition_dim}")
-    print(f"  Output dim: {output_dim}")
+    print(f"  Output dim: {output_dim}  (joint_pos only: {JOINT_POS_DIM} × {future_len})")
 
-    # Create model
+    # Create model — deep residual MLP
     model = FlowMatchingMLP(
         condition_dim=condition_dim,
         output_dim=output_dim,
-        hidden_dims=[512, 512, 512],
-        time_embed_dim=128
+        hidden_dim=512,
+        num_blocks=8,
+        time_embed_dim=128,
+        dropout=0.1,
     )
 
     num_params = sum(p.numel() for p in model.parameters())
     print(f"  Model parameters: {num_params/1e6:.2f}M")
+
+    # Resume from checkpoint (model required, optimizer optional)
+    start_epoch = 0
+    ckpt = None
+    if resume_from:
+        ckpt_path = Path(resume_from)
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"resume_from not found: {resume_from}")
+
+        print(f"\nLoading resume checkpoint: {resume_from}")
+        ckpt = torch.load(str(ckpt_path), map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+        start_epoch = int(ckpt.get("epoch", -1)) + 1
+        print(f"  Loaded model at epoch {ckpt.get('epoch', -1)}")
+
+        if resume_optimizer and "optimizer_state_dict" in ckpt:
+            print("  Loading optimizer state")
+            # trainer is created below, so optimizer state will be loaded after trainer init
+        else:
+            print("  Optimizer state not loaded (fresh optimizer for finetune)")
 
     # Train
     trainer = FlowMatchingTrainer(
@@ -514,11 +790,18 @@ def main():
         train_loader=train_loader,
         val_loader=val_loader,
         lr=lr,
-        device=device
+        device=device,
+        future_len=future_len,
+        joint_pos_dim=JOINT_POS_DIM,
+        smoothness_weight=smoothness_weight,
+        boundary_weight=boundary_weight,
     )
 
-    print(f"\nStarting training for {num_epochs} epochs...")
-    trainer.train(num_epochs=num_epochs, save_path="checkpoints")
+    if ckpt is not None and resume_from and resume_optimizer:
+        trainer.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+
+    print(f"\nStarting training for {num_epochs} epochs from epoch {start_epoch}...")
+    trainer.train(num_epochs=num_epochs, save_path=save_path, start_epoch=start_epoch)
 
     print("\nTraining complete!")
 

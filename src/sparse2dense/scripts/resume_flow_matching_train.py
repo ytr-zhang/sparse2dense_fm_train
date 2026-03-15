@@ -5,6 +5,7 @@ Continue training from a saved checkpoint for additional epochs
 import numpy as np
 import torch
 import torch.nn as nn
+import sys
 from torch.utils.data import DataLoader
 from pathlib import Path
 from tqdm import tqdm
@@ -13,6 +14,117 @@ from src.sparse2dense.scripts.flow_matching_train import (
     ActionChunkDataset,
     FlowMatchingMLP,
 )
+from src.sparse2dense.motion.motion_process import MotionLoader
+
+
+def compute_chunk_jitter_metrics(joint_pos: np.ndarray, future_len: int) -> dict:
+    """Compute intra-chunk and inter-chunk frame-step stats for GT data."""
+    total_frames = int(joint_pos.shape[0])
+    if total_frames < 2:
+        return None
+
+    step = np.linalg.norm(joint_pos[1:] - joint_pos[:-1], axis=1)
+    step_idx = np.arange(total_frames - 1)
+
+    inter_mask = (step_idx % future_len) == (future_len - 1)
+    intra_mask = ~inter_mask
+
+    intra = step[intra_mask]
+    inter = step[inter_mask]
+    eps = 1e-8
+
+    return {
+        "total_frames": total_frames,
+        "num_boundaries": int(inter_mask.sum()),
+        "intra_mean": float(np.mean(intra)),
+        "inter_mean": float(np.mean(inter)),
+        "inter_over_intra": float(np.mean(inter) / (np.mean(intra) + eps)),
+    }
+
+
+def print_chunk_jitter_report(metrics: dict, title: str):
+    if metrics is None:
+        print(f"{title}: not enough frames")
+        return
+    print("-" * 70)
+    print(title)
+    print(
+        f"frames={metrics['total_frames']} boundaries={metrics['num_boundaries']} "
+        f"intra={metrics['intra_mean']:.6f} inter={metrics['inter_mean']:.6f} "
+        f"inter/intra={metrics['inter_over_intra']:.3f}"
+    )
+
+
+def analyze_dataset_chunk_smoothness(
+    data_path: str,
+    history_len: int = 2,
+    future_len: int = 10,
+    max_clips: int = 10,
+    max_chunks_per_clip: int = 50,
+    frame_offset: int = 0,
+):
+    """Analyze GT chunk-boundary smoothness from raw dataset motion.
+
+    This simulates chunk playback in non-overlapping windows of `future_len`.
+    """
+    print("\n" + "=" * 70)
+    print("Dataset 10-chunk smoothness diagnostics (GT)")
+    print("=" * 70)
+
+    loader = MotionLoader(data_path, device="cpu")
+    motion_len = history_len + future_len
+    num_total_clips = len(loader.clip_id_head)
+    num_eval_clips = min(max_clips, num_total_clips)
+
+    clip_ids = np.linspace(0, num_total_clips - 1, num_eval_clips, dtype=int)
+    all_metrics = []
+
+    for cid in clip_ids:
+        head = int(loader.clip_id_head[cid].item())
+        tail = int(loader.clip_id_tail[cid].item())
+        clip_len = tail - head
+
+        max_valid_offset = clip_len - motion_len
+        if max_valid_offset < 0:
+            continue
+
+        off = min(max(frame_offset, 0), max_valid_offset)
+        available = clip_len - off - motion_len + 1
+        num_chunks = min(available // future_len, max_chunks_per_clip)
+        if num_chunks <= 0:
+            continue
+
+        joint_pos_frames = []
+        for chunk_i in range(num_chunks):
+            start = head + off + chunk_i * future_len
+            m_ids = torch.arange(motion_len) + start
+            # keep future part only: [history_len : history_len + future_len)
+            joint_pos = loader.joint_pos[m_ids][history_len:].cpu().numpy()
+            joint_pos_frames.append(joint_pos)
+
+        joint_pos_all = np.concatenate(joint_pos_frames, axis=0)
+        metrics = compute_chunk_jitter_metrics(joint_pos_all, future_len=future_len)
+        if metrics is not None:
+            all_metrics.append(metrics)
+            print_chunk_jitter_report(
+                metrics,
+                title=f"clip={cid} offset={off} chunks={num_chunks}",
+            )
+
+    if not all_metrics:
+        print("No valid clips/chunks found for diagnostics.")
+        return
+
+    intra = np.mean([m["intra_mean"] for m in all_metrics])
+    inter = np.mean([m["inter_mean"] for m in all_metrics])
+    ratio = np.mean([m["inter_over_intra"] for m in all_metrics])
+
+    print("-" * 70)
+    print(
+        f"Summary over {len(all_metrics)} clips: "
+        f"intra={intra:.6f} inter={inter:.6f} inter/intra={ratio:.3f}"
+    )
+    print("=" * 70)
 
 
 class ResumeFlowMatchingTrainer:
@@ -172,6 +284,36 @@ def main():
     batch_size = 512
     additional_epochs = 600  # Train for 600 more epochs (200 -> 800)
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    analyze_only = False
+    analyze_clips = 10
+    analyze_max_chunks = 50
+    analyze_frame_offset = 0
+
+    for arg in sys.argv[1:]:
+        if "=" in arg:
+            key, value = arg.split("=", 1)
+            if key == "checkpoint_path":
+                checkpoint_path = value
+            elif key == "data_path":
+                data_path = value
+            elif key == "history_len":
+                history_len = int(value)
+            elif key == "future_len":
+                future_len = int(value)
+            elif key == "batch_size":
+                batch_size = int(value)
+            elif key == "additional_epochs":
+                additional_epochs = int(value)
+            elif key == "device":
+                device = value
+            elif key == "analyze_only":
+                analyze_only = value.lower() in ("1", "true", "yes", "y")
+            elif key == "analyze_clips":
+                analyze_clips = int(value)
+            elif key == "analyze_max_chunks":
+                analyze_max_chunks = int(value)
+            elif key == "analyze_frame_offset":
+                analyze_frame_offset = int(value)
 
     print("="*60)
     print("Resume Flow Matching Training")
@@ -179,6 +321,17 @@ def main():
     print(f"Device: {device}")
     print(f"Checkpoint: {checkpoint_path}")
     print(f"Additional epochs: {additional_epochs}")
+
+    if analyze_only:
+        analyze_dataset_chunk_smoothness(
+            data_path=data_path,
+            history_len=history_len,
+            future_len=future_len,
+            max_clips=analyze_clips,
+            max_chunks_per_clip=analyze_max_chunks,
+            frame_offset=analyze_frame_offset,
+        )
+        return
 
     # Load checkpoint
     print(f"\nLoading checkpoint...")
